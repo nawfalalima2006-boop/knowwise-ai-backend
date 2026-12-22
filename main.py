@@ -13,7 +13,7 @@ app = FastAPI(title="KnowWise AI Backend")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-        "project-yvt8s.vercel.app",
+        "https://project-yvt8s.vercel.app",
         "http://localhost:8080",  # for testing in TrebEdit
     ],
     allow_credentials=False,
