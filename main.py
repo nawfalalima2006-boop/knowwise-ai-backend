@@ -1,5 +1,8 @@
+import io
 import os
 import uuid
+import zipfile
+import xml.etree.ElementTree as ET
 import fitz
 import requests
 import numpy as np
@@ -14,6 +17,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "https://project-yvt8s.vercel.app",
+        "https://project-xpma1.vercel.app",
         "http://localhost:8080",  # for testing in TrebEdit
     ],
     allow_credentials=False,
@@ -71,6 +75,18 @@ def split_text(text, size=1000, overlap=200):
     return chunks
 
 
+def read_docx(data):
+    ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        if z.getinfo("word/document.xml").file_size > 20 * 1024 * 1024:
+            raise ValueError("too large")
+        root = ET.fromstring(z.read("word/document.xml"))
+    return "\n".join(
+        "".join(t.text or "" for t in p.iter(ns + "t"))
+        for p in root.iter(ns + "p")
+    )
+
+
 @app.get("/")
 def home():
     return {"message": "KnowWise AI backend is running!"}
@@ -78,28 +94,32 @@ def home():
 
 @app.post("/upload")
 def upload_pdf(file: UploadFile = File(...)):
-    if not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(400, "Only PDF files are supported.")
+    name = file.filename.lower()
+    if not name.endswith((".pdf", ".docx")):
+        raise HTTPException(400, "Only PDF and .docx files are supported.")
 
     pdf_bytes = file.file.read()
     if len(pdf_bytes) > 10 * 1024 * 1024:
-        raise HTTPException(400, "PDF must be smaller than 10 MB.")
+        raise HTTPException(400, "File must be smaller than 10 MB.")
 
     try:
-        pdf = fitz.open(stream=pdf_bytes, filetype="pdf")
-        texts = [page.get_text() for page in pdf]
-        pdf.close()
+        if name.endswith(".docx"):
+            texts = [read_docx(pdf_bytes)]
+        else:
+            pdf = fitz.open(stream=pdf_bytes, filetype="pdf")
+            texts = [page.get_text() for page in pdf]
+            pdf.close()
     except Exception:
-        raise HTTPException(400, "Could not read this PDF.")
+        raise HTTPException(400, "Could not read this file.")
 
     chunks, pages = [], []
     for number, text in enumerate(texts, 1):
         for chunk in split_text(text):
             chunks.append(chunk)
-            pages.append(number)
+            pages.append(None if name.endswith(".docx") else number)
 
     if not chunks:
-        raise HTTPException(400, "No readable text found in PDF.")
+        raise HTTPException(400, "No readable text found in this file.")
 
     all_vectors = []
     for i in range(0, len(chunks), 16):
@@ -118,8 +138,8 @@ def upload_pdf(file: UploadFile = File(...)):
 
     return {
         "filename": filename,
-        "pages": len(texts),
-        "message": "PDF uploaded and indexed successfully.",
+        "pages": None if name.endswith(".docx") else len(texts),
+        "message": "File uploaded and indexed successfully.",
     }
 
 
@@ -140,10 +160,15 @@ def ask_uploaded(data: Question):
     document = documents[data.filename]
     query = get_embeddings([question])[0]
     query = query / max(float(np.linalg.norm(query)), 1e-12)
-    best = np.argsort(document["vectors"] @ query)[-4:][::-1]
+    order = np.argsort(document["vectors"] @ query)[::-1]
+    total = len(document["chunks"])
+    if total <= 20:
+        best = list(range(total))  # short file: read all of it
+    else:
+        best = sorted({0, 1, *order[:8]})  # opening + best matches
 
     context = "\n\n".join(
-        f"[Page {document['pages'][i]}]\n{document['chunks'][i]}"
+        f"[Page {document['pages'][i] or 'unknown'}]\n{document['chunks'][i]}"
         for i in best
     )
 
@@ -178,6 +203,6 @@ def ask_uploaded(data: Question):
         "source": document["original_name"],
         "sources": [
             {"page": document["pages"][i], "text": document["chunks"][i][:250]}
-            for i in best
+            for i in order[:3]
         ],
     }
